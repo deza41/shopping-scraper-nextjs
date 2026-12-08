@@ -53,6 +53,17 @@ function looksBlocked(html: string) {
     return false;
 }
 
+// Amazon domain suffix -> ScraperAPI country code. Without one, ScraperAPI exits from a random country,
+// and Amazon then hides the price or shows it in that country's currency and number format.
+const AMAZON_COUNTRIES: Record<string, string> = {
+    "com.au": "au", "co.uk": "uk", "co.jp": "jp", "com.br": "br", "com.mx": "mx",
+    com: "us", ca: "ca", de: "de", fr: "fr", it: "it", es: "es", in: "in",
+};
+
+function amazonSuffix(url: string): string {
+    return new URL(url).hostname.match(/amazon\.([a-z.]+)$/)?.[1] ?? "";
+}
+
 interface FetchOptions {
     render: boolean;
 }
@@ -63,6 +74,10 @@ async function fetchViaScraperApi(url: string, apiKey: string, { render }: Fetch
         url,
         keep_headers: "true",
     });
+    const country = AMAZON_COUNTRIES[amazonSuffix(url)];
+    if (country) {
+        params.set("country_code", country);
+    }
     if (render) {
         params.set("render", "true");
     }
@@ -136,10 +151,39 @@ export async function fetchAmazonHtml(url: string): Promise<string> {
     throw new ScraperBlockedError(url, lastError, Boolean(apiKey), keyRejected);
 }
 
-function cleanPrice(text: string): number | null {
-    const match = text.replace(/,/g, "").match(/[\d]+(\.\d+)?/);
-    if (!match) return null;
-    return parseFloat(match[0]);
+// Only the product's own price boxes. A page-wide ".a-price" also matches carousels of *other* products,
+// which is what a product with no featured offer (or no price in this country) would otherwise report.
+const PRICE_SELECTORS = [
+    "#corePrice_feature_div .a-price:not(.a-text-price) .a-offscreen",
+    "#corePriceDisplay_desktop_feature_div .priceToPay [aria-hidden='true']",
+    "#corePriceDisplay_mobile_feature_div .priceToPay [aria-hidden='true']",
+    "#corePrice_desktop .a-price:not(.a-text-price) .a-offscreen",
+    "#priceblock_dealprice",
+    "#priceblock_saleprice",
+    "#priceblock_ourprice",
+];
+
+// Dollar stores -> the only currency prefixes that mean the store's own currency.
+const DOLLAR_PREFIXES: Record<string, string[]> = {
+    "com.au": ["$", "A$", "AU$"],
+    com: ["$", "US$"],
+    ca: ["$", "C$", "CA$"],
+};
+const COMMA_DECIMAL_STORES = new Set(["de", "fr", "it", "es", "com.br"]);
+
+function parseAmazonPrice(text: string, suffix: string): number | null {
+    // On dollar stores, anything but "$1,234.56" means a foreign-currency or foreign-format page:
+    // better to report no price than a wrong one ("159,00" would otherwise read as 15900).
+    const prefixes = DOLLAR_PREFIXES[suffix];
+    if (prefixes) {
+        const match = text.match(/^([A-Z]{0,2}\$)\s?(\d{1,3}(?:,?\d{3})*(?:\.\d{2})?)$/);
+        return match && prefixes.includes(match[1]) ? parseFloat(match[2].replace(/,/g, "")) : null;
+    }
+    const normalized = COMMA_DECIMAL_STORES.has(suffix)
+        ? text.replace(/[.\s]/g, "").replace(",", ".")
+        : text.replace(/,/g, "");
+    const match = normalized.match(/\d+(\.\d+)?/);
+    return match ? parseFloat(match[0]) : null;
 }
 
 function firstMatch(...values: (string | undefined | null)[]): string {
@@ -158,16 +202,13 @@ export function parseAmazonProduct(html: string, url: string): ScrapedProduct {
         $("h1.a-size-large").first().text()
     );
 
-    const priceText = firstMatch(
-        $(".priceToPay .a-offscreen").first().text(),
-        $(".a-price .a-offscreen").first().text(),
-        $("#corePrice_feature_div .a-offscreen").first().text(),
-        $(".a-price-whole").first().text()
-    );
-    const price = priceText ? cleanPrice(priceText) : null;
+    const priceText = firstMatch(...PRICE_SELECTORS.map((selector) => $(selector).first().text()));
+    const price = priceText ? parseAmazonPrice(priceText, amazonSuffix(url)) : null;
 
-    const savingsMatch = $(".savingsPercentage").first().text().trim().match(/-?\d+%/);
-    const savings_percentage = savingsMatch ? savingsMatch[0] : "";
+    const savingsMatch = $(
+        "#corePriceDisplay_desktop_feature_div .savingsPercentage, #corePriceDisplay_mobile_feature_div .savingsPercentage, #corePrice_desktop .savingsPercentage"
+    ).first().text().trim().match(/-?\d+%/);
+    const savings_percentage = price != null && savingsMatch ? savingsMatch[0] : "";
 
     const image = firstMatch(
         $("#landingImage").attr("src"),
