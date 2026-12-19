@@ -241,7 +241,11 @@ const PRICE_CONTAINERS = [
     ".price",
 ];
 
-const WAS_PRICE_SELECTOR = "del, s, strike, .was-price, .price-was, .old-price, .compare-at-price, .rrp, .price--compare";
+const WAS_PRICE_SELECTOR =
+    "del, s, strike, .was-price, .price-was, .old-price, .compare-at-price, .rrp, .price--compare, [data-price-type='oldPrice']";
+
+// Ancestors that mark a price element as the crossed-out "was" price, not the current one.
+const OLD_PRICE_ANCESTOR = "del, s, strike, .was-price, .price-was, .old-price, .compare-at-price, .rrp, .price--compare, [data-price-type='oldPrice']";
 
 function fromMarkup($: CheerioAPI): Candidate {
     const candidate: Candidate = {};
@@ -253,15 +257,28 @@ function fromMarkup($: CheerioAPI): Candidate {
     // Price: take the first price container that actually holds a number.
     const priceScope = PRICE_CONTAINERS.map((sel) => $(sel).first()).find((el) => el.length && parsePrice(clean(el.text())) != null);
     if (priceScope) {
-        const current = priceScope.find("ins .amount, ins").first();
-        const text = clean((current.length ? current : priceScope.find(".amount, .money").first()).text()) || clean(priceScope.text());
-        candidate.price = parsePrice(text);
+        // Current price: prefer explicit "final/special" markers (Magento data-price-type,
+        // WooCommerce <ins>), then any price element not nested in a was/old container.
+        // Falling back to the container's full text breaks on sale pages, where the old
+        // price is listed first ("$180.00$140.00" would parse as $180).
+        const CURRENT_PRICE_SELECTOR =
+            "[data-price-type='finalPrice'], .special-price .price, .normal-price .price, .sale-price .price, ins .amount, ins, .amount, .money, .price";
+        let current: number | null = null;
+        priceScope.find(CURRENT_PRICE_SELECTOR).each((_, el) => {
+            if (current != null) return;
+            if ($(el).closest(OLD_PRICE_ANCESTOR).length) return;
+            const v = parsePrice(clean($(el).attr("data-price-amount") ?? $(el).text()));
+            if (v != null) current = v;
+        });
+        candidate.price = current ?? parsePrice(clean(priceScope.text()));
         let was: number | null = null;
         priceScope.find(WAS_PRICE_SELECTOR).each((_, el) => {
-            const v = parsePrice(clean($(el).text()));
+            const v = parsePrice(clean($(el).attr("data-price-amount") ?? $(el).text()));
             if (v != null && (was == null || v > was)) was = v;
         });
-        candidate.wasPrice = was;
+        // A "was" price only counts when it exceeds the current price (some templates
+        // duplicate the same element into both roles).
+        candidate.wasPrice = was != null && (candidate.price == null || was > candidate.price) ? was : null;
     }
 
     const rating = parsePrice(clean($(".woocommerce-product-rating .rating, .star-rating .rating").first().text()));
@@ -362,6 +379,25 @@ export function extractProduct(html: string, url: string): ExtractResult {
     }
     const currency = ((pick("currency") as string | undefined) ?? "").toUpperCase();
     if (currency) specs.Currency = currency;
+
+    // Checkout/stackable promos ("EXTRA 20% OFF AT CHECKOUT") aren't reflected in the
+    // listed price, so capture the banner text as a spec — otherwise the sale is invisible.
+    if (!("Promotion" in specs)) {
+        const PROMO_RE = /extra\s+\d{1,2}\s*%\s*off\s*(?:sale\s*)?(?:at\s+(?:the\s+)?checkout)?|\d{1,2}\s*%\s*off\s+(?:at\s+)?checkout/i;
+        // Prefer promo banners in the product area (they apply to this item); fall back to
+        // a site-wide banner in the body text, preferring one mentioning checkout.
+        let promo = "";
+        $('[class*="overlay-text"], [class*="promo"], [class*="offer"]').each((_, el) => {
+            if (promo) return;
+            const m = clean($(el).text()).match(PROMO_RE);
+            if (m) promo = m[0];
+        });
+        if (!promo) {
+            const matches = clean($("body").text()).match(new RegExp(PROMO_RE.source, "gi")) ?? [];
+            promo = matches.find((m) => /checkout/i.test(m)) ?? matches[0] ?? "";
+        }
+        if (promo) specs.Promotion = clean(promo).replace(/\s+/g, " ");
+    }
 
     const product = emptyProduct(url);
     product.name = name;
